@@ -678,6 +678,40 @@ impl DaveSession {
       return Err(ProcessWelcomeError::AlreadyInGroup);
     }
 
+    if self.external_sender.is_none() {
+      return Err(ProcessWelcomeError::NoExternalSender);
+    }
+
+    // openmls consumes the key package before the welcome is validated, and the pending group's
+    // stored state is deleted before joining, while libdave only clears its pending state once
+    // the welcome is joined, so a failure restores the stored state and the pending group
+    let stored_state = self
+      .provider
+      .storage()
+      .values
+      .read()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clone();
+
+    let result = self.join_group(welcome, recognized_user_ids);
+    if result.is_err() {
+      *self
+        .provider
+        .storage()
+        .values
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = stored_state;
+      self.reload_group();
+    }
+
+    result
+  }
+
+  fn join_group(
+    &mut self,
+    welcome: &[u8],
+    recognized_user_ids: Option<&[u64]>,
+  ) -> Result<(), ProcessWelcomeError> {
     let Some(external_sender) = &self.external_sender else {
       return Err(ProcessWelcomeError::NoExternalSender);
     };

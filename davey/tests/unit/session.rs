@@ -236,6 +236,34 @@ fn welcome_rejects_unrecognized_roster_user() {
   ));
 }
 
+/// Not in libdave's tests: libdave only clears its pending state once a welcome is joined,
+/// so a rejected welcome keeps the key package and the pending group for the next one.
+#[test]
+fn rejected_welcome_keeps_pending_state() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut b = init_and_set_external_sender(USER_B, &external_sender, TEST_GROUP_ID);
+
+  let commit_welcome = propose_add_and_commit(&external_sender, &mut a, &mut b);
+  assert!(a.process_commit(&commit_welcome.commit).unwrap());
+  let welcome = commit_welcome.welcome.unwrap();
+
+  assert!(matches!(
+    b.process_welcome(&welcome, Some(&[USER_B])),
+    Err(ProcessWelcomeError::UnrecognizedUser(USER_A))
+  ));
+  assert_eq!(b.status(), SessionStatus::PENDING);
+  assert_eq!(b.epoch(), Some(GroupEpoch::from(0)));
+
+  b.process_welcome(&welcome, Some(&[USER_A, USER_B]))
+    .unwrap();
+  assert_eq!(b.status(), SessionStatus::ACTIVE);
+  assert_eq!(
+    a.get_epoch_authenticator().unwrap().as_slice(),
+    b.get_epoch_authenticator().unwrap().as_slice()
+  );
+}
+
 /// libdave: [`MlsSessionTests.SessionWelcomeRejectsMismatchedGroupId`](https://github.com/discord/libdave/blob/8de72b1f8a2ac3c5a5270755bb8091a62e3c6169/cpp/test/mls_session_tests.cpp#L139)
 #[test]
 fn welcome_rejects_mismatched_group_id() {
