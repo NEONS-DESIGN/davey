@@ -1129,6 +1129,12 @@ impl DaveSession {
       return Ok(());
     }
 
+    // A transition without an established group keeps the session ready but clears the key,
+    // which is not a failure to encrypt, so it is reported before the encryptor warns and counts it
+    if !self.encryptor.has_key_ratchet() {
+      return Err(EncryptError::NotReady);
+    }
+
     match self
       .encryptor
       .encrypt_to_vec(&media_type, codec, packet, encrypted_packet)

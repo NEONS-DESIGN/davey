@@ -8,10 +8,11 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 
 use crate::{
-  CommitWelcome, DaveSession, ProposalsOperationType, SessionStatus,
+  Codec, CommitWelcome, DaveSession, MediaType, OPUS_SILENCE_PACKET, ProposalsOperationType,
+  SessionStatus,
   errors::{
-    GetPairwiseFingerprintError, ProcessCommitError, ProcessProposalsError, ProcessWelcomeError,
-    SetExternalSenderError,
+    EncryptError, GetPairwiseFingerprintError, ProcessCommitError, ProcessProposalsError,
+    ProcessWelcomeError, SetExternalSenderError,
   },
 };
 
@@ -673,4 +674,46 @@ fn group_missing_from_storage_after_failure_is_dropped() {
   ));
   assert!(a.group().is_none());
   assert_eq!(a.status(), SessionStatus::INACTIVE);
+}
+
+/// Not in libdave's tests: a transition without an established group clears the key while
+/// the session stays ready, so a frame is not ready to encrypt instead of a missing key failure.
+#[test]
+fn encrypt_without_key_after_reinit_is_not_ready() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut b = init_and_set_external_sender(USER_B, &external_sender, TEST_GROUP_ID);
+  establish_group(&external_sender, &mut a, &mut b);
+  a.prepare_transition(0, 1).unwrap();
+  assert!(a.can_encrypt());
+
+  a.reinit(TEST_PROTOCOL_VERSION, USER_A, TEST_GROUP_ID, None)
+    .unwrap();
+  a.prepare_transition(0, 1).unwrap();
+  assert!(a.is_ready());
+  assert!(!a.can_encrypt());
+
+  let mut encrypted = Vec::new();
+  assert!(matches!(
+    a.encrypt_into(
+      MediaType::AUDIO,
+      Codec::OPUS,
+      &[0x78, 0x01, 0x02],
+      &mut encrypted
+    ),
+    Err(EncryptError::NotReady)
+  ));
+  let stats = a.get_encryption_stats(Some(MediaType::AUDIO)).unwrap();
+  assert_eq!(stats.failures, 0);
+  assert_eq!(stats.missing_keys, 0);
+
+  // a silence packet still passes through while the session is ready
+  a.encrypt_into(
+    MediaType::AUDIO,
+    Codec::OPUS,
+    &OPUS_SILENCE_PACKET,
+    &mut encrypted,
+  )
+  .unwrap();
+  assert_eq!(encrypted, OPUS_SILENCE_PACKET);
 }
