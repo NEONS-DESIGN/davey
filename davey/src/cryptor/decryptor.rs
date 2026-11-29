@@ -95,6 +95,13 @@ impl Decryptor {
       return Err(DecryptorDecryptError::UnencryptedWhenPassthroughDisabled);
     }
 
+    // Fail before decrypting, as a decrypted frame marks its nonce as used
+    if local_frame.authenticated.len() + local_frame.ciphertext.len() > frame.len() {
+      stats.failures += 1;
+      self.return_frame_processor(local_frame);
+      return Err(DecryptorDecryptError::FrameTooSmall);
+    }
+
     // Try and decrypt with each valid cryptor
     // reverse iterate to try the newest cryptors first
     let mut result = Err(DecryptorDecryptError::MissingKeyRatchet);

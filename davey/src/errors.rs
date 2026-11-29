@@ -305,6 +305,8 @@ pub enum DecryptorDecryptError {
   MissingCryptor,
   #[error("failed to decrypt frame")]
   DecryptionFailure,
+  #[error("output buffer is too small for the decrypted frame")]
+  FrameTooSmall,
 }
 
 #[derive(Debug, Error)]

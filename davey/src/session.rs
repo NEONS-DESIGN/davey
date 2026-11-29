@@ -439,6 +439,57 @@ impl DaveSession {
     proposals: &[u8],
     expected_user_ids: Option<&[u64]>,
   ) -> Result<Option<CommitWelcome>, ProcessProposalsError> {
+    if self.group.is_none() {
+      return Err(ProcessProposalsError::NoGroup);
+    }
+
+    // libdave works on a copy of its state and only keeps it once the commit is made,
+    // so a failure anywhere restores the group, its stored state and the pending commit
+    let stored_state = self
+      .provider
+      .storage()
+      .values
+      .read()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clone();
+    let status = self.status;
+    let pending_commit_bytes = self.pending_commit_bytes.clone();
+
+    let result = self.apply_proposals(operation_type, proposals, expected_user_ids);
+    if result.is_err() {
+      *self
+        .provider
+        .storage()
+        .values
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = stored_state;
+      self.status = status;
+      self.pending_commit_bytes = pending_commit_bytes;
+      self.reload_group();
+    }
+
+    result
+  }
+
+  /// Reloads the group from storage, after the stored state was put back.
+  fn reload_group(&mut self) {
+    let Some(group_id) = self.group.as_ref().map(|group| group.group_id().clone()) else {
+      return;
+    };
+
+    match MlsGroup::load(self.provider.storage(), &group_id) {
+      Ok(Some(group)) => self.group = Some(group),
+      Ok(None) => warn!("Failed to reload group: not in storage"),
+      Err(err) => warn!("Failed to reload group: {err}"),
+    }
+  }
+
+  fn apply_proposals(
+    &mut self,
+    operation_type: ProposalsOperationType,
+    proposals: &[u8],
+    expected_user_ids: Option<&[u64]>,
+  ) -> Result<Option<CommitWelcome>, ProcessProposalsError> {
     let Some(group) = &mut self.group else {
       return Err(ProcessProposalsError::NoGroup);
     };
@@ -449,8 +500,6 @@ impl DaveSession {
       .map_err(ProcessProposalsError::DeserializeProposalFailed)?
       .into();
 
-    // libdave works on a copy of its state, so a rejected batch leaves no trace
-    let mut appended = Vec::new();
     if operation_type == ProposalsOperationType::APPEND {
       let mut accepted = Vec::new();
       let mut remaining_bytes: &[u8] = &proposals;
@@ -527,11 +576,9 @@ impl DaveSession {
       validate_projected_roster(group, group.pending_proposals().chain(&accepted), None)?;
 
       for proposal in accepted {
-        let proposal_ref = proposal.proposal_reference_ref().clone();
         group
           .store_pending_proposal(self.provider.storage(), proposal)
           .map_err(ProcessProposalsError::StorePendingProposalFailed)?;
-        appended.push(proposal_ref);
       }
     } else {
       let mut revoked: Vec<ProposalRef> = Vec::new();
@@ -591,20 +638,9 @@ impl DaveSession {
       self.pending_commit_bytes = None;
     }
 
-    let (commit, welcome, _group_info) =
-      match group.commit_to_pending_proposals(&self.provider, &self.signer) {
-        Ok(result) => result,
-        Err(err) => {
-          for proposal_ref in &appended {
-            if let Err(remove_err) =
-              group.remove_pending_proposal(self.provider.storage(), proposal_ref)
-            {
-              warn!("Failed to roll back proposal {proposal_ref:?}: {remove_err}");
-            }
-          }
-          return Err(ProcessProposalsError::CommitToPendingProposalsFailed(err));
-        }
-      };
+    let (commit, welcome, _group_info) = group
+      .commit_to_pending_proposals(&self.provider, &self.signer)
+      .map_err(ProcessProposalsError::CommitToPendingProposalsFailed)?;
 
     self.status = SessionStatus::AWAITING_RESPONSE;
 
@@ -1080,8 +1116,9 @@ impl DaveSession {
   }
 
   /// Decrypt an end-to-end encrypted packet into a provided buffer, returning the number of bytes written.
-  /// To keep parity with libdave, this writes as much as the buffer allows,
-  /// the provided buffer should at least be the length of the encrypted packet.
+  /// The provided buffer should at least be the length of the encrypted packet.
+  /// Unlike libdave, an encrypted packet that does not fit fails with `FrameTooSmall`
+  /// and can be decrypted again, while a passed through packet is still cut to the buffer.
   pub fn decrypt_into(
     &mut self,
     user_id: u64,

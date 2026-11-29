@@ -594,3 +594,39 @@ fn revoke_leaving_invalid_roster_keeps_proposals() {
   ));
   assert_eq!(a.group().unwrap().pending_proposals().count(), 2);
 }
+
+/// libdave only keeps its new state once the commit is made, so a batch that fails to commit
+/// (here a remove of a leaf that is not in the group) keeps the earlier pending commit.
+#[test]
+fn removal_of_unknown_leaf_keeps_pending_commit() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut b = init_and_set_external_sender(USER_B, &external_sender, TEST_GROUP_ID);
+  establish_group(&external_sender, &mut a, &mut b);
+
+  let remove_b = external_sender.remove_message(1, 1);
+  let commit = a
+    .process_proposals(
+      ProposalsOperationType::APPEND,
+      &TestExternalSender::batch(&[&remove_b]),
+      None,
+    )
+    .unwrap()
+    .expect("a commit should be produced")
+    .commit;
+
+  let remove_unknown = external_sender.remove_message(1, 5);
+  let result = a.process_proposals(
+    ProposalsOperationType::APPEND,
+    &TestExternalSender::batch(&[&remove_unknown]),
+    None,
+  );
+
+  assert!(matches!(
+    result,
+    Err(ProcessProposalsError::CommitToPendingProposalsFailed(_))
+  ));
+  assert_eq!(a.status(), SessionStatus::AWAITING_RESPONSE);
+  assert_eq!(a.group().unwrap().pending_proposals().count(), 1);
+  assert!(a.process_commit(&commit).unwrap());
+}

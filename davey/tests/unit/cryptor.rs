@@ -303,3 +303,26 @@ fn new_domain_install_restarts_nonce_sequence() {
     truncated_nonce_of(&first_domain_frame)
   );
 }
+
+/// Not in libdave, which returns zero bytes written: a buffer too small for the decrypted frame
+/// is an error that leaves the frame's nonce unused, so it can be decrypted again.
+#[test]
+fn decrypt_into_too_small_buffer_keeps_nonce() {
+  let frame = from_hex(RANDOM_BYTES);
+  let encrypted_frame = encrypt_frame_for_user(USER_ID, &frame);
+
+  let mut decryptor = Decryptor::new();
+  decryptor.transition_to_key_ratchet(static_key_ratchet(USER_ID));
+
+  let mut too_small = vec![0u8; frame.len() - 1];
+  assert!(matches!(
+    decryptor.decrypt(MediaType::AUDIO, &encrypted_frame, &mut too_small),
+    Err(DecryptorDecryptError::FrameTooSmall)
+  ));
+  assert_eq!(decryptor.stats[MediaType::AUDIO as usize].successes, 0);
+
+  assert_eq!(
+    decrypt_frame(&mut decryptor, &encrypted_frame).expect("the nonce should be unused"),
+    frame.len()
+  );
+}
