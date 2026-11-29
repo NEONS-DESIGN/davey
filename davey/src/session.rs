@@ -472,16 +472,24 @@ impl DaveSession {
   }
 
   /// Reloads the group from storage, after the stored state was put back.
+  /// If it cannot be loaded, the group is dropped so it does not differ from storage.
   fn reload_group(&mut self) {
     let Some(group_id) = self.group.as_ref().map(|group| group.group_id().clone()) else {
       return;
     };
 
     match MlsGroup::load(self.provider.storage(), &group_id) {
-      Ok(Some(group)) => self.group = Some(group),
-      Ok(None) => warn!("Failed to reload group: not in storage"),
-      Err(err) => warn!("Failed to reload group: {err}"),
+      Ok(Some(group)) => {
+        self.group = Some(group);
+        return;
+      }
+      Ok(None) => warn!("Failed to reload group, dropping it: not in storage"),
+      Err(err) => warn!("Failed to reload group, dropping it: {err}"),
     }
+
+    self.group = None;
+    self.pending_commit_bytes = None;
+    self.status = SessionStatus::INACTIVE;
   }
 
   fn apply_proposals(

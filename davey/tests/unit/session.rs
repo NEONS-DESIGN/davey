@@ -658,3 +658,19 @@ fn removal_of_unknown_leaf_keeps_pending_commit() {
   assert_eq!(a.group().unwrap().pending_proposals().count(), 1);
   assert!(a.process_commit(&commit).unwrap());
 }
+
+/// Not in libdave's tests: a group that cannot be loaded again after a failure is dropped,
+/// so the session does not keep a group that is no longer in storage.
+#[test]
+fn group_missing_from_storage_after_failure_is_dropped() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  a.provider().storage().values.write().unwrap().clear();
+
+  assert!(matches!(
+    a.process_proposals(ProposalsOperationType::APPEND, &[0xFF], None),
+    Err(ProcessProposalsError::DeserializeProposalFailed(_))
+  ));
+  assert!(a.group().is_none());
+  assert_eq!(a.status(), SessionStatus::INACTIVE);
+}
