@@ -232,7 +232,13 @@ impl DaveSession {
     }
 
     // Clear storage
-    self.provider.storage().values.write().unwrap().clear();
+    self
+      .provider
+      .storage()
+      .values
+      .write()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clear();
 
     self.join_key_package_ref = None;
     self.pending_commit_bytes = None;
