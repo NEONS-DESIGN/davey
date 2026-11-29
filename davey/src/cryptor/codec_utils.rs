@@ -139,14 +139,13 @@ pub fn process_frame_h264(processor: &mut OutboundFrameProcessor, frame: &[u8]) 
         &frame[nal_unit_payload_start..],
         frame.len() - nal_unit_payload_start,
       );
+      // a short payload can make the covered bytes run past the end of this NAL unit,
+      // and the nonzero slice/IDR header keeps the next NAL unit from starting before the payload
+      let unencrypted_end =
+        (nal_unit_payload_start + nal_unit_pps_bytes as usize).min(next_nalu_start);
 
-      processor.add_unencrypted_bytes(
-        &frame[nal_unit_start_index..][..(NAL_UNIT_HEADER_SIZE + nal_unit_pps_bytes as usize)],
-      );
-      processor.add_encrypted_bytes(
-        &frame[(nal_unit_start_index + NAL_UNIT_HEADER_SIZE + nal_unit_pps_bytes as usize)
-          ..next_nalu_start],
-      );
+      processor.add_unencrypted_bytes(&frame[nal_unit_start_index..unencrypted_end]);
+      processor.add_encrypted_bytes(&frame[unencrypted_end..next_nalu_start]);
     } else {
       // copy the whole NAL unit
       processor.add_unencrypted_bytes(&frame[nal_unit_start_index..next_nalu_start]);
@@ -195,10 +194,10 @@ pub fn process_frame_h265(processor: &mut OutboundFrameProcessor, frame: &[u8]) 
 
     if nal_type < NAL_TYPE_VCL_CUTOFF {
       // found a VCL NAL, encrypt the payload only
-      processor.add_unencrypted_bytes(&frame[nal_unit_start_index..][..NAL_UNIT_HEADER_SIZE]);
-      processor.add_encrypted_bytes(
-        &frame[(nal_unit_start_index + NAL_UNIT_HEADER_SIZE)..next_nalu_start],
-      );
+      // the next NAL unit may start inside this header, but never before this NAL unit
+      let header_end = (nal_unit_start_index + NAL_UNIT_HEADER_SIZE).min(next_nalu_start);
+      processor.add_unencrypted_bytes(&frame[nal_unit_start_index..header_end]);
+      processor.add_encrypted_bytes(&frame[header_end..next_nalu_start]);
     } else {
       // copy the whole NAL unit
       processor.add_unencrypted_bytes(&frame[nal_unit_start_index..next_nalu_start]);
@@ -227,11 +226,19 @@ pub fn process_frame_vp8(processor: &mut OutboundFrameProcessor, frame: &[u8]) -
   // if this is a delta frame the depacketizer only needs the first byte of the payload
   // header (since that's where the key frame flag is)
 
-  let unencrypted_header_bytes: usize = if frame[0] & 0x01 == 0 {
+  let Some(&payload_header) = frame.first() else {
+    warn!("VP8 frame is empty");
+    return false;
+  };
+  let unencrypted_header_bytes: usize = if payload_header & 0x01 == 0 {
     KEY_FRAME_UNENCRYPTED_BYTES
   } else {
     DELTA_FRAME_UNENCRYPTED_BYTES
   };
+  if frame.len() < unencrypted_header_bytes {
+    warn!("VP8 frame is too small to contain the payload header");
+    return false;
+  }
 
   processor.add_unencrypted_bytes(&frame[..unencrypted_header_bytes]);
   processor.add_encrypted_bytes(&frame[unencrypted_header_bytes..]);

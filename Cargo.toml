@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
 
+# The bindings are unused by this fork; add them back here to build them
 members = [
     "davey",
-    "davey-node",
-    "davey-python",
+    # "davey-node",
+    # "davey-python",
 ]
 
 [profile.release]

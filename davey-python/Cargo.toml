@@ -9,5 +9,5 @@ name = "davey"
 crate-type = ["cdylib"]
 
 [dependencies]
-davey = { path = "../davey", features = ["pyo3"] }
+davey = { path = "../davey", features = ["pyo3", "timing-stats"] }
 pyo3 = "0.29.3"

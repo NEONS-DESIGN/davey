@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use tracing::{debug, warn};
 
 use crate::errors::EncryptorEncryptError;
@@ -23,7 +21,7 @@ pub struct EncryptionStats {
   pub successes: u64,
   /// Number of encryption failures
   pub failures: u64,
-  /// Total encryption duration in microseconds
+  /// Total encryption duration in microseconds, only measured with the `timing-stats` feature
   pub duration: u64,
   /// Total amounts of encryption attempts
   pub attempts: u64,
@@ -95,7 +93,8 @@ impl Encryptor {
       return Err(EncryptorEncryptError::MissingKeyRatchet);
     }
 
-    let start = Instant::now();
+    #[cfg(feature = "timing-stats")]
+    let start = std::time::Instant::now();
 
     let mut frame_processor = self.get_or_create_frame_processor();
     let result = self.encrypt_with_processor(
@@ -108,7 +107,10 @@ impl Encryptor {
     self.return_frame_processor(frame_processor);
 
     let stats = &mut self.stats[*media_type as usize];
-    stats.duration += start.elapsed().as_micros() as u64;
+    #[cfg(feature = "timing-stats")]
+    {
+      stats.duration += start.elapsed().as_micros() as u64;
+    }
     if result.is_ok() {
       stats.successes += 1;
     } else {
@@ -280,7 +282,7 @@ impl Encryptor {
       return (None, 0);
     }
 
-    self.truncated_nonce += 1;
+    self.truncated_nonce = self.truncated_nonce.wrapping_add(1);
     let generation = compute_wrapped_generation(
       self.current_key_generation,
       self.truncated_nonce >> RATCHET_GENERATION_SHIFT_BITS,

@@ -127,6 +127,8 @@ pub enum ProcessProposalsError {
   InvalidRoster(#[from] RosterError),
   #[error("failed to store pending proposal: {0}")]
   StorePendingProposalFailed(MemoryStorageError),
+  #[error("proposal is already queued or repeated in the batch")]
+  DuplicateProposal,
   #[error("processed message was not a proposal")]
   MessageNotProposal,
   #[error("failed to deserialize proposal ref: {0}")]

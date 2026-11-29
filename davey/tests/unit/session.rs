@@ -8,9 +8,10 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 
 use crate::{
-  CommitWelcome, DaveSession, ProposalsOperationType,
+  CommitWelcome, DaveSession, ProposalsOperationType, SessionStatus,
   errors::{
-    ProcessCommitError, ProcessProposalsError, ProcessWelcomeError, SetExternalSenderError,
+    GetPairwiseFingerprintError, ProcessCommitError, ProcessProposalsError, ProcessWelcomeError,
+    SetExternalSenderError,
   },
 };
 
@@ -75,6 +76,50 @@ impl TestExternalSender {
     VLBytes::new(message.tls_serialize_detached().unwrap())
       .tls_serialize_detached()
       .unwrap()
+  }
+
+  /// Returns one serialized external proposal message removing the member at `leaf_index`.
+  fn remove_message(&self, epoch: u64, leaf_index: u32) -> Vec<u8> {
+    ExternalProposal::new_remove::<OpenMlsRustCrypto>(
+      LeafNodeIndex::new(leaf_index),
+      self.group_id.clone(),
+      GroupEpoch::from(epoch),
+      &self.signer,
+      SenderExtensionIndex::new(0),
+    )
+    .unwrap()
+    .tls_serialize_detached()
+    .unwrap()
+  }
+
+  /// Returns one serialized external proposal message adding the owner of `key_package`.
+  fn add_message(&self, epoch: u64, key_package: &[u8]) -> Vec<u8> {
+    let proposal = self.propose_add(epoch, key_package);
+    VLBytes::tls_deserialize_exact_bytes(&proposal)
+      .unwrap()
+      .as_slice()
+      .to_vec()
+  }
+
+  /// Returns the payload of an append [dave_mls_proposals (27)](https://daveprotocol.com/#dave_mls_proposals-27)
+  /// message carrying all `messages` in one batch.
+  fn batch(messages: &[&[u8]]) -> Vec<u8> {
+    VLBytes::new(messages.concat())
+      .tls_serialize_detached()
+      .unwrap()
+  }
+
+  /// Returns the payload of an append [dave_mls_proposals (27)](https://daveprotocol.com/#dave_mls_proposals-27)
+  /// message proposing to add the owners of all `key_packages` in one batch.
+  fn propose_add_batch(&self, epoch: u64, key_packages: &[&[u8]]) -> Vec<u8> {
+    let mut messages = Vec::new();
+    for key_package in key_packages {
+      let proposal = self.propose_add(epoch, key_package);
+      let message = VLBytes::tls_deserialize_exact_bytes(&proposal).unwrap();
+      messages.extend_from_slice(message.as_slice());
+    }
+
+    VLBytes::new(messages).tls_serialize_detached().unwrap()
   }
 }
 
@@ -379,4 +424,173 @@ fn proposals_without_state_reports_error() {
     session.process_proposals(ProposalsOperationType::APPEND, &[], None),
     Err(ProcessProposalsError::NoGroup)
   ));
+}
+
+/// Not in libdave's tests: libdave applies an append batch to a copy of its state,
+/// so a rejected proposal discards the whole batch.
+#[test]
+fn rejected_proposal_batch_keeps_no_proposals() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut c = init_and_set_external_sender(USER_C, &external_sender, TEST_GROUP_ID);
+  let mut d = init_and_set_external_sender(USER_D, &external_sender, TEST_GROUP_ID);
+  let c_key_package = c.create_key_package().unwrap();
+  let d_key_package = d.create_key_package().unwrap();
+
+  let proposals = external_sender.propose_add_batch(0, &[&c_key_package, &d_key_package]);
+  let result = a.process_proposals(
+    ProposalsOperationType::APPEND,
+    &proposals,
+    Some(&[USER_A, USER_C]),
+  );
+
+  assert!(matches!(
+    result,
+    Err(ProcessProposalsError::UnexpectedUser(USER_D))
+  ));
+  assert_eq!(a.group().unwrap().pending_proposals().count(), 0);
+}
+
+/// Not in libdave's tests: libdave revokes on a copy of its proposal queue,
+/// so an unknown proposal ref keeps every queued proposal.
+#[test]
+fn revoke_with_unknown_ref_keeps_proposals() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut c = init_and_set_external_sender(USER_C, &external_sender, TEST_GROUP_ID);
+  let c_key_package = c.create_key_package().unwrap();
+  prepare_commit(
+    &mut a,
+    &external_sender.propose_add(0, &c_key_package),
+    &[USER_A, USER_C],
+  );
+
+  let mut revoked = a
+    .group()
+    .unwrap()
+    .pending_proposals()
+    .next()
+    .unwrap()
+    .proposal_reference_ref()
+    .tls_serialize_detached()
+    .unwrap();
+  revoked.extend(
+    VLBytes::new(vec![0xAB; 32])
+      .tls_serialize_detached()
+      .unwrap(),
+  );
+  let revoke = VLBytes::new(revoked).tls_serialize_detached().unwrap();
+
+  let result = a.process_proposals(ProposalsOperationType::REVOKE, &revoke, None);
+
+  assert!(matches!(
+    result,
+    Err(ProcessProposalsError::RemovingPendingProposalFailed(_))
+  ));
+  assert_eq!(a.group().unwrap().pending_proposals().count(), 1);
+}
+
+/// Not in libdave's tests: deleting the replaced pending group must not delete the
+/// stored state of the group joined through the welcome, which has the same group id.
+#[test]
+fn welcome_keeps_joined_group_in_storage() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut b = init_and_set_external_sender(USER_B, &external_sender, TEST_GROUP_ID);
+  establish_group(&external_sender, &mut a, &mut b);
+
+  let group_id = b.group().unwrap().group_id().clone();
+  let stored = MlsGroup::load(b.provider().storage(), &group_id).unwrap();
+
+  assert_eq!(
+    stored.map(|group| group.epoch()),
+    Some(b.group().unwrap().epoch())
+  );
+}
+
+/// Not in libdave's tests: a group still at epoch 0 while awaiting its own commit is not
+/// established, so it has no keys to fingerprint.
+#[test]
+fn fingerprint_requires_established_group() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut b = init_and_set_external_sender(USER_B, &external_sender, TEST_GROUP_ID);
+  propose_add_and_commit(&external_sender, &mut a, &mut b);
+  assert_eq!(a.status(), SessionStatus::AWAITING_RESPONSE);
+
+  assert!(matches!(
+    a.get_key_fingerprint_pair(0, USER_A),
+    Err(GetPairwiseFingerprintError::NoEstablishedGroup)
+  ));
+}
+
+/// libdave rejects a batch whose proposal ref repeats one in the batch or in the queue.
+#[test]
+fn duplicate_proposal_ref_is_rejected() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut b = init_and_set_external_sender(USER_B, &external_sender, TEST_GROUP_ID);
+  establish_group(&external_sender, &mut a, &mut b);
+  let remove_b = external_sender.remove_message(1, 1);
+
+  let result = a.process_proposals(
+    ProposalsOperationType::APPEND,
+    &TestExternalSender::batch(&[&remove_b, &remove_b]),
+    None,
+  );
+  assert!(matches!(
+    result,
+    Err(ProcessProposalsError::DuplicateProposal)
+  ));
+  assert_eq!(a.group().unwrap().pending_proposals().count(), 0);
+
+  let batch = TestExternalSender::batch(&[&remove_b]);
+  a.process_proposals(ProposalsOperationType::APPEND, &batch, None)
+    .unwrap();
+  let result = a.process_proposals(ProposalsOperationType::APPEND, &batch, None);
+  assert!(matches!(
+    result,
+    Err(ProcessProposalsError::DuplicateProposal)
+  ));
+  assert_eq!(a.group().unwrap().pending_proposals().count(), 1);
+}
+
+/// A revoke that would leave an invalid roster keeps every queued proposal.
+#[test]
+fn revoke_leaving_invalid_roster_keeps_proposals() {
+  let external_sender = TestExternalSender::new(TEST_GROUP_ID);
+  let mut a = init_and_set_external_sender(USER_A, &external_sender, TEST_GROUP_ID);
+  let mut b = init_and_set_external_sender(USER_B, &external_sender, TEST_GROUP_ID);
+  establish_group(&external_sender, &mut a, &mut b);
+
+  // B rejoins with a new key package, replacing its old leaf
+  let mut new_b = init_and_set_external_sender(USER_B, &external_sender, TEST_GROUP_ID);
+  let new_b_key_package = new_b.create_key_package().unwrap();
+  let remove_b = external_sender.remove_message(1, 1);
+  let add_new_b = external_sender.add_message(1, &new_b_key_package);
+  a.process_proposals(
+    ProposalsOperationType::APPEND,
+    &TestExternalSender::batch(&[&remove_b, &add_new_b]),
+    Some(&[USER_A, USER_B]),
+  )
+  .unwrap();
+
+  // revoking only the remove would leave B twice in the roster
+  let remove_ref = a
+    .group()
+    .unwrap()
+    .pending_proposals()
+    .find(|proposal| matches!(proposal.proposal(), Proposal::Remove(_)))
+    .unwrap()
+    .proposal_reference_ref()
+    .tls_serialize_detached()
+    .unwrap();
+  let revoke = VLBytes::new(remove_ref).tls_serialize_detached().unwrap();
+  let result = a.process_proposals(ProposalsOperationType::REVOKE, &revoke, None);
+
+  assert!(matches!(
+    result,
+    Err(ProcessProposalsError::InvalidRoster(_))
+  ));
+  assert_eq!(a.group().unwrap().pending_proposals().count(), 2);
 }

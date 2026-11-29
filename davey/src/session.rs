@@ -1,6 +1,5 @@
 #[cfg(feature = "napi")]
 use napi_derive::napi;
-use num_derive::FromPrimitive;
 use openmls::{
   group::{ProcessMessageError, *},
   prelude::{hash_ref::ProposalRef, tls_codec::Serialize, *},
@@ -12,6 +11,7 @@ use openmls_traits::storage::StorageProvider;
 #[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use std::{
+  array::TryFromSliceError,
   borrow::Cow,
   collections::{HashMap, HashSet},
   fmt::Debug,
@@ -77,7 +77,7 @@ pub const DAVE_PROTOCOL_VERSION: u16 = 1;
   feature = "pyo3",
   pyclass(eq, eq_int, rename_all = "snake_case", from_py_object)
 )]
-#[derive(Clone, Copy, Debug, FromPrimitive, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProposalsOperationType {
   APPEND = 0,
   REVOKE = 1,
@@ -270,6 +270,11 @@ impl DaveSession {
     )
   }
 
+  #[cfg(test)]
+  pub(crate) fn provider(&self) -> &OpenMlsRustCrypto {
+    &self.provider
+  }
+
   /// The group of this session.
   pub fn group(&self) -> Option<&MlsGroup> {
     self.group.as_ref()
@@ -444,7 +449,10 @@ impl DaveSession {
       .map_err(ProcessProposalsError::DeserializeProposalFailed)?
       .into();
 
+    // libdave works on a copy of its state, so a rejected batch leaves no trace
+    let mut appended = Vec::new();
     if operation_type == ProposalsOperationType::APPEND {
+      let mut accepted = Vec::new();
       let mut remaining_bytes: &[u8] = &proposals;
       while !remaining_bytes.is_empty() {
         let (mls_message, leftover) = MlsMessageIn::tls_deserialize_bytes(remaining_bytes)
@@ -473,66 +481,85 @@ impl DaveSession {
 
         let processed_message = group.process_message(&self.provider, protocol_message)?;
 
-        match processed_message.into_content() {
-          ProcessedMessageContent::ProposalMessage(proposal) => {
-            if !matches!(proposal.proposal(), Proposal::Add(_) | Proposal::Remove(_)) {
-              return Err(ProcessProposalsError::UnexpectedProposalType);
+        let ProcessedMessageContent::ProposalMessage(proposal) = processed_message.into_content()
+        else {
+          return Err(ProcessProposalsError::MessageNotProposal);
+        };
+
+        match proposal.proposal() {
+          Proposal::Add(add_proposal) => {
+            let incoming_user_id =
+              credential_user_id(add_proposal.key_package().leaf_node().credential())
+                .map_err(ProcessProposalsError::CredentialContentConvertFailed)?;
+
+            debug!("Storing add proposal for user {incoming_user_id}");
+
+            if let Some(ids) = expected_user_ids
+              && !ids.contains(&incoming_user_id)
+            {
+              return Err(ProcessProposalsError::UnexpectedUser(incoming_user_id));
             }
-
-            if let Proposal::Add(add_proposal) = proposal.proposal() {
-              let incoming_user_id = u64::from_be_bytes(
-                add_proposal
-                  .key_package()
-                  .leaf_node()
-                  .credential()
-                  .serialized_content()
-                  .try_into()
-                  .map_err(ProcessProposalsError::CredentialContentConvertFailed)?,
-              );
-
-              debug!("Storing add proposal for user {incoming_user_id}");
-
-              if let Some(ids) = expected_user_ids
-                && !ids.contains(&incoming_user_id)
-              {
-                return Err(ProcessProposalsError::UnexpectedUser(incoming_user_id));
-              }
-            } else if let Proposal::Remove(remove_proposal) = proposal.proposal() {
-              let leaf_index = remove_proposal.removed();
-              let member = group.member(leaf_index);
-              let outgoing_user_id = {
-                if let Some(member) = member {
-                  u64::from_be_bytes(
-                    member
-                      .serialized_content()
-                      .try_into()
-                      .unwrap_or([0, 0, 0, 0, 0, 0, 0, 0]),
-                  )
-                } else {
-                  0u64
-                }
-              };
-              debug!(
-                "Storing remove proposal for user {outgoing_user_id} (leaf index: {leaf_index})",
-              );
-            }
-
-            group
-              .store_pending_proposal(self.provider.storage(), *proposal)
-              .map_err(ProcessProposalsError::StorePendingProposalFailed)?;
           }
-          _ => return Err(ProcessProposalsError::MessageNotProposal),
+          Proposal::Remove(remove_proposal) => {
+            let leaf_index = remove_proposal.removed();
+            let outgoing_user_id = group
+              .member(leaf_index)
+              .map_or(0, |member| credential_user_id(member).unwrap_or(0));
+            debug!(
+              "Storing remove proposal for user {outgoing_user_id} (leaf index: {leaf_index})",
+            );
+          }
+          _ => return Err(ProcessProposalsError::UnexpectedProposalType),
         }
+
+        let proposal_ref = proposal.proposal_reference_ref();
+        if group
+          .pending_proposals()
+          .chain(&accepted)
+          .any(|queued| queued.proposal_reference_ref() == proposal_ref)
+        {
+          return Err(ProcessProposalsError::DuplicateProposal);
+        }
+
+        accepted.push(*proposal);
+      }
+
+      validate_projected_roster(group, group.pending_proposals().chain(&accepted), None)?;
+
+      for proposal in accepted {
+        let proposal_ref = proposal.proposal_reference_ref().clone();
+        group
+          .store_pending_proposal(self.provider.storage(), proposal)
+          .map_err(ProcessProposalsError::StorePendingProposalFailed)?;
+        appended.push(proposal_ref);
       }
     } else {
+      let mut revoked: Vec<ProposalRef> = Vec::new();
       let mut remaining_bytes: &[u8] = &proposals;
       while !remaining_bytes.is_empty() {
         let (proposal_ref, leftover) = ProposalRef::tls_deserialize_bytes(remaining_bytes)
           .map_err(ProcessProposalsError::DeserializeProposalRefFailed)?;
         remaining_bytes = leftover;
 
+        let is_queued = group
+          .pending_proposals()
+          .any(|queued| queued.proposal_reference_ref() == &proposal_ref);
+        if !is_queued || revoked.contains(&proposal_ref) {
+          return Err(ProcessProposalsError::RemovingPendingProposalFailed(
+            RemoveProposalError::ProposalNotFound,
+          ));
+        }
+        revoked.push(proposal_ref);
+      }
+
+      let remaining = group
+        .pending_proposals()
+        .filter(|queued| !revoked.contains(queued.proposal_reference_ref()));
+      validate_projected_roster(group, remaining, None)?;
+
+      for proposal_ref in &revoked {
         debug!("Removing pending proposal {:?}", proposal_ref);
-        group.remove_pending_proposal(self.provider.storage(), &proposal_ref)?;
+        group.remove_pending_proposal(self.provider.storage(), proposal_ref)?;
       }
     }
 
@@ -556,8 +583,6 @@ impl DaveSession {
       return Ok(None);
     }
 
-    validate_projected_roster(group, group.pending_proposals(), None)?;
-
     if group.pending_commit().is_some() {
       warn!("A pending commit was already created! Removing...");
       group
@@ -566,9 +591,20 @@ impl DaveSession {
       self.pending_commit_bytes = None;
     }
 
-    let (commit, welcome, _group_info) = group
-      .commit_to_pending_proposals(&self.provider, &self.signer)
-      .map_err(ProcessProposalsError::CommitToPendingProposalsFailed)?;
+    let (commit, welcome, _group_info) =
+      match group.commit_to_pending_proposals(&self.provider, &self.signer) {
+        Ok(result) => result,
+        Err(err) => {
+          for proposal_ref in &appended {
+            if let Err(remove_err) =
+              group.remove_pending_proposal(self.provider.storage(), proposal_ref)
+            {
+              warn!("Failed to roll back proposal {proposal_ref:?}: {remove_err}");
+            }
+          }
+          return Err(ProcessProposalsError::CommitToPendingProposalsFailed(err));
+        }
+      };
 
     self.status = SessionStatus::AWAITING_RESPONSE;
 
@@ -645,13 +681,8 @@ impl DaveSession {
 
     if let Some(ids) = recognized_user_ids {
       for member in staged_join.members() {
-        let user_id = u64::from_be_bytes(
-          member
-            .credential
-            .serialized_content()
-            .try_into()
-            .map_err(ProcessWelcomeError::CredentialContentConvertFailed)?,
-        );
+        let user_id = credential_user_id(&member.credential)
+          .map_err(ProcessWelcomeError::CredentialContentConvertFailed)?;
 
         if !ids.contains(&user_id) {
           return Err(ProcessWelcomeError::UnrecognizedUser(user_id));
@@ -659,13 +690,15 @@ impl DaveSession {
       }
     }
 
-    let group = staged_join.into_group(&self.provider)?;
-
-    if let Some(mut pending_group) = self.group.take() {
+    // The pending group has the same group id, so its stored state has to go before the
+    // joined group is stored, or deleting it would delete the joined group's state
+    if let Some(pending_group) = &mut self.group {
       pending_group
         .delete(self.provider.storage())
         .map_err(ProcessWelcomeError::DeletingPendingGroupFailed)?;
     }
+
+    let group = staged_join.into_group(&self.provider)?;
 
     debug!(
       "Welcomed to group successfully, our leaf index is {:?}, our epoch is {:?}",
@@ -750,19 +783,13 @@ impl DaveSession {
           group.merge_staged_commit(&self.provider, *staged_commit)?;
         }
         ProcessedMessageContent::OwnPendingCommit => {
-          // This is our own commit, so merge our pending commit instead.
-          match &self.pending_commit_bytes {
-            Some(expected) if expected.as_slice() == commit => {
-              debug!("Found own commit, merging pending commit instead.");
-              let Some(staged_commit) = group.pending_commit() else {
-                return Err(ProcessCommitError::NoPendingCommit);
-              };
-              validate_staged_commit(group, staged_commit, group.own_leaf_index())?;
-              group.merge_pending_commit(&self.provider)?;
-            }
-            Some(_) => return Err(ProcessCommitError::OwnCommitMismatch),
-            None => return Err(ProcessCommitError::NoPendingCommit),
-          }
+          // Our own commit, already checked to match the pending commit, so merge that instead
+          debug!("Found own commit, merging pending commit instead.");
+          let Some(staged_commit) = group.pending_commit() else {
+            return Err(ProcessCommitError::NoPendingCommit);
+          };
+          validate_staged_commit(group, staged_commit, group.own_leaf_index())?;
+          group.merge_pending_commit(&self.provider)?;
         }
         _ => return Err(ProcessCommitError::ProcessedMessageNotStagedCommit),
       },
@@ -841,12 +868,17 @@ impl DaveSession {
     Ok(())
   }
 
-  /// Whether the session has a group past epoch 0, which is only for the pending group.
-  fn has_established_group(&self) -> bool {
+  /// The group if it is past epoch 0, which is only for the pending group.
+  fn established_group(&self) -> Option<&MlsGroup> {
     self
       .group
       .as_ref()
-      .is_some_and(|group| group.epoch().as_u64() != 0)
+      .filter(|group| group.epoch().as_u64() != 0)
+  }
+
+  /// Whether the session has a group past epoch 0, which is only for the pending group.
+  fn has_established_group(&self) -> bool {
+    self.established_group().is_some()
   }
 
   /// Get the verification code of another member of the group.
@@ -879,26 +911,16 @@ impl DaveSession {
     version: u16,
     user_id: u64,
   ) -> Result<[Vec<u8>; 2], GetPairwiseFingerprintError> {
-    if self.status == SessionStatus::PENDING {
-      return Err(GetPairwiseFingerprintError::NoEstablishedGroup);
-    }
-    let Some(group) = &self.group else {
+    let Some(group) = self.established_group() else {
       return Err(GetPairwiseFingerprintError::NoEstablishedGroup);
     };
 
     let our_uid = self.user_id();
     let their_uid = user_id;
 
-    let member = group.members().find(|member| {
-      let uid = u64::from_be_bytes(
-        member
-          .credential
-          .serialized_content()
-          .try_into()
-          .unwrap_or([0, 0, 0, 0, 0, 0, 0, 0]),
-      );
-      uid == their_uid
-    });
+    let member = group
+      .members()
+      .find(|member| credential_user_id(&member.credential).is_ok_and(|uid| uid == their_uid));
 
     let Some(member) = member else {
       return Err(GetPairwiseFingerprintError::UserNotInGroup);
@@ -912,26 +934,26 @@ impl DaveSession {
 
   /// Should only be called when the session has a group
   fn update_ratchets(&mut self) -> Result<(), UpdateRatchetsError> {
-    let group = self
-      .group
-      .as_ref()
-      .expect("update ratchets called without a group");
+    let Some(group) = self.group.as_ref() else {
+      return Err(UpdateRatchetsError::NoEstablishedGroup);
+    };
     debug!(
       "Updating MLS ratchets for {:?} users",
       group.members().count()
     );
 
     // Update decryptors
+    let own_user_id = self.user_id();
+    let mut current_members = HashSet::new();
     for member in group.members() {
-      let Ok(user_id_bytes) = TryInto::<[u8; 8]>::try_into(member.credential.serialized_content())
-      else {
+      let Ok(uid) = credential_user_id(&member.credential) else {
         warn!("Failed to get uid for member index {:?}", member.index);
         continue;
       };
-      let uid = u64::from_be_bytes(user_id_bytes);
+      current_members.insert(uid);
 
       // Exclude making a decryptor for ourselves
-      if uid == self.user_id() {
+      if uid == own_user_id {
         continue;
       }
 
@@ -949,29 +971,17 @@ impl DaveSession {
     }
 
     // Remove old decryptors
-    let current_members: Vec<u64> = group
-      .members()
-      .map(|member| {
-        u64::from_be_bytes(
-          member
-            .credential
-            .serialized_content()
-            .try_into()
-            .unwrap_or([0, 0, 0, 0, 0, 0, 0, 0]),
-        )
-      })
-      .collect();
     self
       .decryptors
-      .retain(|&uid, _| current_members.contains(&uid));
+      .retain(|uid, _| current_members.contains(uid));
 
     // Update privacy code
-    let old_code = self.privacy_code.clone();
-    let epoch_authenticator = self.group.as_ref().unwrap().epoch_authenticator();
-    self.privacy_code = generate_displayable_code_internal(epoch_authenticator.as_slice(), 30, 5)?;
-    if self.privacy_code != old_code {
-      debug!("New Voice Privacy Code: {:?}", self.privacy_code);
+    let privacy_code =
+      generate_displayable_code_internal(group.epoch_authenticator().as_slice(), 30, 5)?;
+    if privacy_code != self.privacy_code {
+      debug!("New Voice Privacy Code: {:?}", privacy_code);
     }
+    self.privacy_code = privacy_code;
 
     self.is_ready = true;
 
@@ -980,10 +990,7 @@ impl DaveSession {
 
   /// See [Sender Key Derivation](https://daveprotocol.com/#sender-key-derivation).
   fn get_key_ratchet(&self, user_id: u64) -> Result<HashRatchet, UpdateRatchetsError> {
-    if self.status == SessionStatus::PENDING {
-      return Err(UpdateRatchetsError::NoEstablishedGroup);
-    }
-    let Some(group) = &self.group else {
+    let Some(group) = self.established_group() else {
       return Err(UpdateRatchetsError::NoEstablishedGroup);
     };
 
@@ -996,7 +1003,7 @@ impl DaveSession {
       )
       .map_err(UpdateRatchetsError::ExportingSecretFailed)?;
 
-    trace!("Got base secret for user {:?}: {:?}", user_id, base_secret);
+    trace!("Got base secret for user {:?}", user_id);
     Ok(HashRatchet::new(base_secret))
   }
 
@@ -1007,13 +1014,8 @@ impl DaveSession {
     codec: Codec,
     packet: &'a [u8],
   ) -> Result<Cow<'a, [u8]>, EncryptError> {
-    if !self.is_ready {
-      return Err(EncryptError::NotReady);
-    }
-
-    // Return the packet back to the client (passthrough) if the packet is an opus silence packet
-    // This may change in the future, see: https://daveprotocol.com/#silence-packets
-    if codec == Codec::OPUS && packet == OPUS_SILENCE_PACKET {
+    // A silence packet passes through, so it can be borrowed instead of copied
+    if self.is_ready && codec == Codec::OPUS && packet == OPUS_SILENCE_PACKET {
       return Ok(Cow::Borrowed(packet));
     }
 
@@ -1112,15 +1114,7 @@ impl DaveSession {
     self.group.as_ref().map(|group| {
       group
         .members()
-        .map(|member| {
-          u64::from_be_bytes(
-            member
-              .credential
-              .serialized_content()
-              .try_into()
-              .unwrap_or([0, 0, 0, 0, 0, 0, 0, 0]),
-          )
-        })
+        .map(|member| credential_user_id(&member.credential).unwrap_or(0))
         .collect()
     })
   }
@@ -1145,6 +1139,13 @@ impl DaveSession {
   }
 }
 
+/// Reads the user ID that a basic credential carries as 8 big endian bytes.
+fn credential_user_id(credential: &Credential) -> Result<u64, TryFromSliceError> {
+  Ok(u64::from_be_bytes(
+    credential.serialized_content().try_into()?,
+  ))
+}
+
 /// Validates all credentials are basic and non-repeating
 /// See https://github.com/discord/libdave/blob/8de72b1f8a2ac3c5a5270755bb8091a62e3c6169/cpp/src/mls/session.cpp#L486-L499
 fn validate_roster(roster: impl IntoIterator<Item = Credential>) -> Result<(), RosterError> {
@@ -1153,12 +1154,8 @@ fn validate_roster(roster: impl IntoIterator<Item = Credential>) -> Result<(), R
     if credential.credential_type() != CredentialType::Basic {
       return Err(RosterError::UnexpectedCredentialType);
     }
-    let user_id = u64::from_be_bytes(
-      credential
-        .serialized_content()
-        .try_into()
-        .map_err(RosterError::CredentialContentConvertFailed)?,
-    );
+    let user_id =
+      credential_user_id(&credential).map_err(RosterError::CredentialContentConvertFailed)?;
     if !user_ids.insert(user_id) {
       return Err(RosterError::DuplicateUser(user_id));
     }

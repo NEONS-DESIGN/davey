@@ -1,9 +1,4 @@
-use std::{
-  cmp::min,
-  collections::VecDeque,
-  sync::Arc,
-  time::{Duration, Instant},
-};
+use std::{cmp::min, collections::VecDeque, sync::Arc, time::Duration};
 
 use tracing::{debug, trace, warn};
 
@@ -21,7 +16,7 @@ pub struct DecryptionStats {
   pub successes: u64,
   /// Number of decryption failures
   pub failures: u64,
-  /// Total decryption duration in microseconds
+  /// Total decryption duration in microseconds, only measured with the `timing-stats` feature
   pub duration: u64,
   /// Total amounts of decryption attempts
   pub attempts: u64,
@@ -62,7 +57,8 @@ impl Decryptor {
     encrypted_frame: &[u8],
     frame: &mut [u8],
   ) -> Result<usize, DecryptorDecryptError> {
-    let start = Instant::now();
+    #[cfg(feature = "timing-stats")]
+    let start = std::time::Instant::now();
 
     // Skip decrypting for silence frames
     // This may change in the future, see: https://daveprotocol.com/#silence-packets
@@ -132,8 +128,10 @@ impl Decryptor {
       }
     };
 
-    let stats = &mut self.stats[media_type as usize];
-    stats.duration += start.elapsed().as_micros() as u64;
+    #[cfg(feature = "timing-stats")]
+    {
+      self.stats[media_type as usize].duration += start.elapsed().as_micros() as u64;
+    }
 
     // FIXME this technically should return when local_frame drops, but thats gonna be a bit annoying here
     self.return_frame_processor(local_frame);

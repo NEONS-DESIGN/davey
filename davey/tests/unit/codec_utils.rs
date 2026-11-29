@@ -222,3 +222,35 @@ fn h265_two_idr_slice() {
   let frame_processor = process("0000010201abab0000010201abab", Codec::H265);
   assert_eq!(ranges(&frame_processor), [(0, 6), (8, 6)]);
 }
+
+/// Not in libdave: a frame too short for the VP8 payload header is encrypted as a whole.
+#[test]
+fn vp8_short_frames_fall_back_to_full_encryption() {
+  for frame in [&[][..], &[0x00, 0x01, 0x02][..]] {
+    let mut frame_processor = OutboundFrameProcessor::new();
+    frame_processor.process_frame(frame, Codec::VP8);
+    assert!(frame_processor.unencrypted_ranges.is_empty());
+    assert_eq!(frame_processor.encrypted_bytes, frame);
+  }
+}
+
+/// Not in libdave: the bytes covering the PPS id never extend past the NAL unit.
+#[test]
+fn h264_pps_bytes_are_clamped_to_nal_unit() {
+  // IDR with a one byte payload at the end of the frame
+  let frame_processor = process("000001 65 80", Codec::H264);
+  assert_eq!(ranges(&frame_processor), [(0, 6)]);
+  assert!(frame_processor.encrypted_bytes.is_empty());
+
+  // IDR with a one byte payload followed by an SPS
+  let frame_processor = process("000001 65 80 000001 6742", Codec::H264);
+  assert_eq!(ranges(&frame_processor), [(0, 12)]);
+  assert!(frame_processor.encrypted_bytes.is_empty());
+}
+
+/// Not in libdave: a start code right after an H265 NAL header must not panic.
+#[test]
+fn h265_start_code_inside_nal_header() {
+  let frame_processor = process("000001 0000 01aa", Codec::H265);
+  assert!(frame_processor.encrypted_bytes.is_empty());
+}

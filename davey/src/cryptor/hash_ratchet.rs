@@ -15,7 +15,7 @@ pub struct HashRatchet {
 
 impl HashRatchet {
   pub fn new(secret: Vec<u8>) -> Self {
-    trace!("Creating hash ratchet with secret: {:x?}", secret);
+    trace!("Creating hash ratchet");
     Self {
       next_generation: 0,
       domain_identity: secret.clone(),

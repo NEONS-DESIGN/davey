@@ -7,7 +7,7 @@ version = "0.0.0"
 crate-type = ["cdylib"]
 
 [dependencies]
-davey = { path = "../davey", features = ["napi"] }
+davey = { path = "../davey", features = ["napi", "timing-stats"] }
 napi = { version = "3.2.4", features = ["napi6"] }
 napi-derive = "3.2.4"
 log = "0.4.27"
